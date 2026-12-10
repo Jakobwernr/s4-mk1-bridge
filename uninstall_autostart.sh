@@ -1,0 +1,5 @@
+#!/bin/bash
+# Stop the background bridge and remove the login item.
+launchctl bootout "gui/$(id -u)/com.s4bridge" >/dev/null 2>&1 || true
+rm -f "$HOME/Library/LaunchAgents/com.s4bridge.plist"
+echo "Autostart removed. (You can still start the bridge by hand with ./start_s4.command.)"

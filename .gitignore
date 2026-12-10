@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+*.log
+# built by ./build_audio.sh
+s4_audio
+# personal / local files, not for the public repository
+archive/
+HANDOVER.md
+*.tsi
+!template_GenericMIDI.tsi
+s4_midi_layout.json
