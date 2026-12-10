@@ -160,6 +160,25 @@ alternate setting 1, write `01` to bulk OUT 0x01 (reply on 0x81).
   97-minute test with real DJing there were about ten short dropouts, mostly while loading tracks.
 - 48 kHz and the S4's audio inputs are untested; only 44.1 kHz output is used.
 
+## Ideas for further development
+- **A CoreAudio plug-in instead of BlackHole.** An AudioServerPlugIn (a driver that runs inside macOS's audio
+  system) can open the S4's USB interface itself with only an ad-hoc signature: no kernel extension and no
+  security changes (shown by s4mk1-revival-macos, below). The S4 would then appear as a real 4-in / 4-out audio
+  device clocked by the S4 itself. That would remove BlackHole, the resampler and their extra latency, and make
+  the S4's audio inputs usable. The plug-in would take over the USB side of `s4_audio` and serve the same
+  control socket, so `s4_bridge.py` and the MIDI mapping stay as they are. Note: reusing code from
+  s4mk1-revival-macos (GPL-2.0-only) would make the combined work GPL-2.0-only.
+- Convert the remaining output ("Center.Preview Play" has no LED yet).
+
+## Related projects
+- [s4mk1-revival-macos](https://github.com/almoretti/s4mk1-revival-macos): the opposite approach. A kernel
+  extension makes Traktor Pro 4 recognise the S4 as a native S4 (no MIDI mapping), and a CoreAudio plug-in
+  handles USB, audio, controls and LEDs. Closer to the original experience, but it needs Reduced Security,
+  kext signature checks turned off and a trip to recovery mode; tested with Traktor Pro 4.5 on macOS 26.
+  This project needs no changes to macOS security and is tested with Traktor Pro 3.
+- [dekkr-s4mk1](https://github.com/Ouille/dekkr-s4mk1): a USB probe and MIDI bridge for the S4 MK1 in Rust
+  (in French), made for a web DJ app; controls only, no LEDs or audio.
+
 ## Credits
 - The LED numbers and the audio format come from the Linux kernel driver snd-usb-caiaq (`sound/usb/caiaq`).
 - The rest was decoded from USB captures and learn sessions with the tools in this repository.
