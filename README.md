@@ -69,6 +69,13 @@ convert. It builds on `template_GenericMIDI.tsi` (a Generic MIDI device without 
   set them.
 - Only one bridge runs at a time. If you start it while another one (e.g. the autostart) is running, it says so and
   waits until the other one stops.
+- **Run for one Traktor session:** `./start_s4.command --traktor-session` (add `--audio` if needed).
+  The bridge opens its MIDI ports, then uses macOS to find and open Traktor by bundle ID. It stops when you quit
+  Traktor with Cmd-Q, even if the S4 is unplugged. This mode returns immediately if a bridge is already running.
+- **Sync controls:** A Traktor session resends known fader and knob positions after a short startup delay.
+  The initial report and automatic resend skip the FX knobs, so they leave the preset values alone until you move
+  a knob. If the S4 has sent no positions yet, move one fader slightly to get a full report.
+  `./start_s4.command --sync` tells the running bridge to send all known positions, including FX.
 - **Start at login:** `./install_autostart.sh [options]` (e.g. `--audio`); remove with `./uninstall_autostart.sh`.
   The login job runs with `ProcessType Interactive`, so macOS does not throttle it like a background job.
   Log: `~/Library/Logs/s4-bridge.log` (started afresh when it grows over 20 MB).

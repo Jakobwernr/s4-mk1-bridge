@@ -7,6 +7,8 @@ Only one instance runs at a time: a second one waits until the first has stopped
 
   python s4_service.py [options]                    controls and LEDs only
   python s4_service.py --audio [options]            also audio through the S4 (BlackHole -> S4)
+  python s4_service.py --traktor-session [options]  open Traktor and stop the bridge when Traktor quits
+  python s4_service.py --sync                       resend current positions from the running bridge
   python s4_service.py --audio --audio-opts "--buffer-ms 10 --gain -3"   options for s4_audio
 
 Options: see s4_bridge.py (--print, --jog-div, --bend-*, --no-leds, --led-chunks) and
@@ -18,6 +20,8 @@ import s4_bridge
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOCK = os.path.expanduser("~/.s4_control.sock")
 LOG_MAX = 20_000_000          # bytes; launchd appends to the log file forever
+TRAKTOR_BUNDLE_ID = "com.native-instruments.Traktor"
+TRAKTOR_STARTUP_SECONDS = 8
 _proc = None
 _stopping = False
 
@@ -52,20 +56,13 @@ def audio_args():
         args.append("--no-reset")
     return args + shlex.split(opts)
 
-def start_audio(args):
-    """Start s4_audio and wait until its control socket exists (or it exits). Returns the process."""
-    exe = os.path.join(HERE, "s4_audio")
-    if not os.path.exists(exe):
-        sys.exit("s4_audio is not built: run ./build_audio.sh")
+def start_audio(exe, args):
+    """Start s4_audio. Its control socket appears when the S4 is ready."""
     if os.path.exists(SOCK):
         os.unlink(SOCK)
     # own session: Ctrl-C in the terminal reaches only this service, which stops s4_audio after the
     # bridge has switched the LEDs off (s4_audio also stops by itself if this service dies)
-    proc = subprocess.Popen([exe] + args, cwd=HERE, start_new_session=True)
-    end = time.time() + 20
-    while time.time() < end and proc.poll() is None and not os.path.exists(SOCK):
-        time.sleep(0.2)
-    return proc
+    return subprocess.Popen([exe] + args, cwd=HERE, start_new_session=True)
 
 def stop_audio():
     global _proc
@@ -75,33 +72,61 @@ def stop_audio():
             _proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             _proc.kill()
+            _proc.wait()
     _proc = None
 
 def main():
+    if sys.argv[1:] == ["--sync"]:
+        s4_bridge.request_sync()
+        return 0
     sys.stdout.reconfigure(line_buffering=True)     # complete lines in the log file, in the right order
     sys.stderr.reconfigure(line_buffering=True)
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     trim_log()
+    traktor_session = "--traktor-session" in sys.argv
     try:
-        lock = s4_bridge.acquire_lock()        # only one instance (e.g. autostart + a manual start)
+        lock = s4_bridge.acquire_lock(wait=not traktor_session)
+    except BlockingIOError:
+        print("S4 bridge is already running.")
+        return 0
     except KeyboardInterrupt:
         return 0
-    args = audio_args()
-    ports = s4_bridge.ports_from_args()       # MIDI ports + LED state, kept across reconnects
-    try:
-        return run(ports, args)
-    finally:
-        ports.close()
-        stop_audio()
+    with lock:
+        args = audio_args()
+        exe = os.path.join(HERE, "s4_audio")
+        if not os.path.exists(exe):
+            sys.exit("s4_audio is not built: run ./build_audio.sh")
+        ports = s4_bridge.ports_from_args()   # ready before Traktor opens and kept across reconnects
+        traktor = None
+        try:
+            if traktor_session:
+                traktor = subprocess.Popen(
+                    ["/usr/bin/open", "-W", "-b", TRAKTOR_BUNDLE_ID], start_new_session=True
+                )
+            return run(ports, exe, args, traktor)
+        finally:
+            ports.close()
+            stop_audio()
+            if traktor is not None and traktor.poll() is None:
+                # Only stop the open(1) waiter. Traktor itself can remain open.
+                traktor.terminate()
+                traktor.wait()
 
-def run(ports, args):
+def run(ports, exe, args, traktor=None):
     global _proc
+    sync_at = time.monotonic() + TRAKTOR_STARTUP_SECONDS if traktor is not None else None
+
+    def traktor_closed():
+        return traktor is not None and traktor.poll() is not None
+
     fails, started = 0, 0.0
     while True:
         try:
             if _stopping:
                 return 0
+            if traktor_closed():
+                return traktor.returncode
             if _proc is None or _proc.poll() is not None:
                 if _proc is not None:
                     rc = _proc.returncode
@@ -109,14 +134,21 @@ def run(ports, args):
                     if rc == 2:                  # bad option: restarting will not help
                         return 2
                     fails = fails + 1 if time.time() - started < 30 else 0
-                    time.sleep(3 if fails < 5 else 10)   # back off if it keeps failing (e.g. S4 used by another program)
+                    delay = 3 if fails < 5 else 10      # back off if the S4 is busy or keeps failing
+                    if traktor is None:
+                        time.sleep(delay)
+                    else:
+                        try:
+                            return traktor.wait(timeout=delay)
+                        except subprocess.TimeoutExpired:
+                            pass
                     print("restarting s4_audio ...", flush=True)
                 trim_log()
                 started = time.time()
-                _proc = start_audio(args)
+                _proc = start_audio(exe, args)
             if _proc.poll() is None and os.path.exists(SOCK):
-                if s4_bridge.main(ports, SOCK) == 0 or _stopping:
-                    return 0                     # stopped on purpose
+                if s4_bridge.main(ports, SOCK, should_stop=traktor_closed, sync_at=sync_at) == 0 or _stopping:
+                    return traktor.returncode if traktor_closed() else 0
             else:
                 time.sleep(1)                    # s4_audio is waiting for the S4 (or just exited)
         except KeyboardInterrupt:
