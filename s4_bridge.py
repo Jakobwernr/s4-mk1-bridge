@@ -41,6 +41,7 @@ BEND_RELEASE = 0.08      # seconds to fall back to no bend
 LAYOUT_FILE = os.path.join(HERE, "s4_midi_layout.json")
 LOCK_FILE = os.path.expanduser("~/.s4_bridge.lock")
 SYNC_SOCKET = os.path.expanduser("~/.s4_bridge_sync.sock")
+SYNC_AFTER_TRAKTOR = 1.0  # seconds after Traktor's first MIDI message (it sends its LED states when it opens the port)
 FX_KNOBS = {name for name in M.ANALOG if ".FX." in name}
 
 def build_layout():
@@ -250,12 +251,15 @@ class Ports:
         self.out = rtmidi.MidiOut()
         self.out.open_virtual_port("S4 MK1 Bridge")
         self.inp = None
+        self.midi_seen = None               # time of the first MIDI message from Traktor (= Traktor is listening)
         if leds:
             self.inp = rtmidi.MidiIn()
             self.inp.ignore_types(sysex=True, timing=True, active_sense=True)
             self.inp.set_callback(self._on_midi)
             self.inp.open_virtual_port("S4 MK1 Bridge")      # Traktor's Out-Port
     def _on_midi(self, event, data=None):
+        if self.midi_seen is None:
+            self.midi_seen = time.monotonic()
         self.leds.push(event[0])
     def close(self):
         for p in (self.out, self.inp):
@@ -359,9 +363,43 @@ class S4Link:
         except OSError:
             pass
 
-def main(ports, sock_path, *, should_stop=lambda: False, sync_at=None):
+def _sync_due(ports, fallback_at):
+    """Automatic sync: shortly after Traktor's first MIDI message; without one (e.g. --no-leds) at fallback_at."""
+    now = time.monotonic()
+    if ports.midi_seen is not None:
+        return now >= ports.midi_seen + SYNC_AFTER_TRAKTOR
+    return fallback_at is not None and now >= fallback_at
+
+def open_sync_listener():
+    """Unix socket for `--sync` requests; None (and a log line) if it cannot be created."""
+    listener = socket.socket(socket.AF_UNIX)
+    try:
+        if os.path.exists(SYNC_SOCKET):
+            os.unlink(SYNC_SOCKET)            # stale socket from a previous run, under the service lock
+        listener.bind(SYNC_SOCKET)
+        os.chmod(SYNC_SOCKET, 0o600)
+        listener.listen(1)
+        listener.setblocking(False)
+        return listener
+    except OSError as e:
+        listener.close()
+        print(f"--sync is not available ({SYNC_SOCKET}: {e}); the bridge runs without it.", flush=True)
+        return None
+
+def close_sync_listener(listener):
+    if listener is None:
+        return
+    listener.close()
+    try:
+        os.unlink(SYNC_SOCKET)
+    except OSError:
+        pass
+
+def main(ports, sock_path, *, should_stop=lambda: False, auto_sync=False, sync_fallback_at=None):
     """Run the bridge on s4_audio's control socket until it breaks (returns 1), s4_audio is not
-    reachable (3) or Ctrl-C / stop (0). Called by s4_service.py, which owns the ports."""
+    reachable (3) or Ctrl-C / stop (0). Called by s4_service.py, which owns the ports.
+    auto_sync (Traktor session): keep the FX knobs' first values to themselves and send the known
+    positions once Traktor listens (see _sync_due)."""
     opt = lambda flag, default: float(sys.argv[sys.argv.index(flag) + 1]) if flag in sys.argv else default
     jog_div = int(opt("--jog-div", 15))
     bend = (opt("--bend-ref", BEND_REF), opt("--bend-exp", BEND_EXP), opt("--bend-depth", BEND_DEPTH))
@@ -372,30 +410,24 @@ def main(ports, sock_path, *, should_stop=lambda: False, sync_at=None):
         print(e, flush=True)
         return 3
     bridge = Bridge(ports.out.send_message, _print_log if "--print" in sys.argv else None,
-                    jog_div, *bend, preserve_fx=sync_at is not None)
+                    jog_div, *bend, preserve_fx=auto_sync)
     code = 0
-    listener = socket.socket(socket.AF_UNIX)
-    listening = False
+    pending_sync = auto_sync
+    listener = open_sync_listener()
     try:
-        if os.path.exists(SYNC_SOCKET):
-            os.unlink(SYNC_SOCKET)            # stale socket from a previous run, under the service lock
-        listener.bind(SYNC_SOCKET)
-        listening = True
-        os.chmod(SYNC_SOCKET, 0o600)
-        listener.listen(1)
-        listener.setblocking(False)
         if leds:
             leds.restore(dev)                    # LEDs as Traktor last set them (all off on the first start)
         print('MIDI ports "S4 MK1 Bridge" are live - Ctrl-C to stop.', flush=True)
         while not should_stop():
-            if sync_at is not None and time.monotonic() >= sync_at:
+            if pending_sync and _sync_due(ports, sync_fallback_at):
                 count = bridge.sync_positions(include_fx=False)
                 if count:
                     print(f"Automatically synced {count} S4 control positions.", flush=True)
-                sync_at = None
+                pending_sync = False
             for kind, msg in M.split_messages(dev.read(5)):
                 bridge.feed(kind, msg)
-            handle_sync_request(listener, bridge)
+            if listener is not None:
+                handle_sync_request(listener, bridge)
             bridge.tick()
             if leds: leds.pump(dev)
     except KeyboardInterrupt:
@@ -404,9 +436,7 @@ def main(ports, sock_path, *, should_stop=lambda: False, sync_at=None):
         print("S4 connection lost:", e, flush=True)
         code = 1
     finally:
-        listener.close()
-        if listening:
-            os.unlink(SYNC_SOCKET)
+        close_sync_listener(listener)
         try:
             if leds and code == 0:
                 leds.all_off(dev)

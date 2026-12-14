@@ -21,7 +21,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SOCK = os.path.expanduser("~/.s4_control.sock")
 LOG_MAX = 20_000_000          # bytes; launchd appends to the log file forever
 TRAKTOR_BUNDLE_ID = "com.native-instruments.Traktor"
-TRAKTOR_STARTUP_SECONDS = 8
+TRAKTOR_STARTUP_SECONDS = 8    # automatic sync without LED input (--no-leds): nothing tells us Traktor is up
+TRAKTOR_FALLBACK_SECONDS = 30  # with LED input the sync follows Traktor's first MIDI message; this is the fallback
 _proc = None
 _stopping = False
 
@@ -87,8 +88,9 @@ def main():
     traktor_session = "--traktor-session" in sys.argv
     try:
         lock = s4_bridge.acquire_lock(wait=not traktor_session)
-    except BlockingIOError:
-        print("S4 bridge is already running.")
+    except BlockingIOError:                    # only with --traktor-session (it does not wait)
+        print("S4 bridge is already running (the autostart?) - opening Traktor.", flush=True)
+        subprocess.run(["/usr/bin/open", "-b", TRAKTOR_BUNDLE_ID])
         return 0
     except KeyboardInterrupt:
         return 0
@@ -115,7 +117,9 @@ def main():
 
 def run(ports, exe, args, traktor=None):
     global _proc
-    sync_at = time.monotonic() + TRAKTOR_STARTUP_SECONDS if traktor is not None else None
+    fallback = None
+    if traktor is not None:
+        fallback = time.monotonic() + (TRAKTOR_STARTUP_SECONDS if ports.inp is None else TRAKTOR_FALLBACK_SECONDS)
 
     def traktor_closed():
         return traktor is not None and traktor.poll() is not None
@@ -147,7 +151,8 @@ def run(ports, exe, args, traktor=None):
                 started = time.time()
                 _proc = start_audio(exe, args)
             if _proc.poll() is None and os.path.exists(SOCK):
-                if s4_bridge.main(ports, SOCK, should_stop=traktor_closed, sync_at=sync_at) == 0 or _stopping:
+                if s4_bridge.main(ports, SOCK, should_stop=traktor_closed, auto_sync=traktor is not None,
+                                  sync_fallback_at=fallback) == 0 or _stopping:
                     return traktor.returncode if traktor_closed() else 0
             else:
                 time.sleep(1)                    # s4_audio is waiting for the S4 (or just exited)

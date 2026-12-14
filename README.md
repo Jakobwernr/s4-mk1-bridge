@@ -71,10 +71,12 @@ convert. It builds on `template_GenericMIDI.tsi` (a Generic MIDI device without 
   waits until the other one stops.
 - **Run for one Traktor session:** `./start_s4.command --traktor-session` (add `--audio` if needed).
   The bridge opens its MIDI ports, then uses macOS to find and open Traktor by bundle ID. It stops when you quit
-  Traktor with Cmd-Q, even if the S4 is unplugged. This mode returns immediately if a bridge is already running.
-- **Sync controls:** A Traktor session resends known fader and knob positions after a short startup delay.
-  The initial report and automatic resend skip the FX knobs, so they leave the preset values alone until you move
-  a knob. If the S4 has sent no positions yet, move one fader slightly to get a full report.
+  Traktor with Cmd-Q, even if the S4 is unplugged. If a bridge is already running (e.g. the autostart), it only
+  opens Traktor.
+- **Sync controls:** In a Traktor session the bridge sends the known fader and knob positions as soon as Traktor
+  listens (a second after Traktor first talks to the "S4 MK1 Bridge" port; after 30 s at the latest, or after 8 s with
+  `--no-leds`). The initial report and this automatic sync skip the FX knobs, so they leave the preset values alone
+  until you move a knob. If the S4 has sent no positions yet, move one fader slightly to get a full report.
   `./start_s4.command --sync` tells the running bridge to send all known positions, including FX.
 - **Start at login:** `./install_autostart.sh [options]` (e.g. `--audio`); remove with `./uninstall_autostart.sh`.
   The login job runs with `ProcessType Interactive`, so macOS does not throttle it like a background job.
@@ -112,6 +114,8 @@ Traktor plays to the virtual device **BlackHole 16ch**; `s4_audio` reads it and 
 |---|---|---|
 | `--audio` | off | also play Traktor's audio through the S4 |
 | `--audio-opts "..."` | | options for `s4_audio` (list at the top of `s4_audio.c`) |
+| `--traktor-session` | off | open Traktor, sync the control positions when it listens, stop when Traktor quits |
+| `--sync` | | on its own (`./start_s4.command --sync`): make the running bridge resend all control positions, FX included |
 | `--bend-depth D` | 0.60 | wheel turned untouched = stepless tempo bend; strongest bend as a fraction of tempo (0.6 = 60 %) |
 | `--bend-ref N` | 750 | wheel speed (ticks/s) that gives full bend; lower = bends more at the same speed |
 | `--bend-exp X` | 1.15 | curve: 1 = linear, bigger = finer at slow speeds |
