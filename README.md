@@ -12,8 +12,8 @@ S4 <--USB--> s4_audio (C) <--Unix socket--> s4_bridge.py <--MIDI "S4 MK1 Bridge"
                  +------------- audio (optional, BlackHole 16ch) <---------------------+
 ```
 `s4_audio` is the only program that opens the S4: it reads the controls, writes the LEDs and, with `--audio`,
-streams the audio. `s4_bridge.py` does the MIDI side. `s4_service.py` (started by `start_s4.command` or the
-autostart) runs both and restarts them after unplugging or USB errors.
+streams the audio. `s4_bridge.py` does the MIDI side. `s4_service.py` (started by `start_s4.command` or by the
+Traktor watcher that `install_autostart.sh` installs) runs both and restarts them after unplugging or USB errors.
 
 **Works:** all buttons, faders, knobs, encoders, jog wheels (scratch when touched, progressive tempo bend
 when not touched), all LEDs (buttons, deck indicators, level meters), the two 7-segment loop-size displays,
@@ -61,26 +61,29 @@ convert. It builds on `template_GenericMIDI.tsi` (a Generic MIDI device without 
 "S4 MK1 Bridge"); `--template` takes another one.
 
 ## Run
-- `./start_s4.command` (or double-click it) for the controls and LEDs, `./start_s4.command --audio` to also play
-  Traktor's audio through the S4 (see below). Stop with Ctrl-C. Options are passed through, e.g.
-  `./start_s4.command --print` (shows every MIDI/LED event). Start it before Traktor, so that the MIDI ports exist.
-- It waits for the S4 if it isn't plugged in and reconnects after unplugging. The MIDI ports "S4 MK1 Bridge" stay
-  open meanwhile, so Traktor keeps its connection, and after a reconnect the LEDs come back the way Traktor last
-  set them.
-- Only one bridge runs at a time. If you start it while another one (e.g. the autostart) is running, it says so and
-  waits until the other one stops.
-- **Run for one Traktor session:** `./start_s4.command --traktor-session` (add `--audio` if needed).
-  The bridge opens its MIDI ports, then uses macOS to find and open Traktor by bundle ID. It stops when you quit
-  Traktor with Cmd-Q, even if the S4 is unplugged. If a bridge is already running (e.g. the autostart), it only
-  opens Traktor.
-- **Sync controls:** In a Traktor session the bridge sends the known fader and knob positions as soon as Traktor
-  listens (a second after Traktor first talks to the "S4 MK1 Bridge" port; after 30 s at the latest, or after 8 s with
-  `--no-leds`). The initial report and this automatic sync skip the FX knobs, so they leave the preset values alone
-  until you move a knob. If the S4 has sent no positions yet, move one fader slightly to get a full report.
-  `./start_s4.command --sync` tells the running bridge to send all known positions, including FX.
-- **Start at login:** `./install_autostart.sh [options]` (e.g. `--audio`); remove with `./uninstall_autostart.sh`.
-  The login job runs with `ProcessType Interactive`, so macOS does not throttle it like a background job.
-  Log: `~/Library/Logs/s4-bridge.log` (started afresh when it grows over 20 MB).
+There are three ways to run the bridge. Options such as `--audio` (see below) work with all of them.
+
+- **Automatically with Traktor (recommended):** `./install_autostart.sh` (add `--audio` if you use the S4's audio
+  outputs). From then on, also after every login, a small watcher keeps the MIDI ports "S4 MK1 Bridge" open and
+  starts the bridge whenever Traktor runs, however you open Traktor; when you quit Traktor, the bridge stops and the
+  S4 is free again. Remove it with `./uninstall_autostart.sh`. It runs with `ProcessType Interactive`, so macOS does
+  not throttle it like a background job. Log: `~/Library/Logs/s4-bridge.log` (started afresh over 20 MB).
+  If Traktor was already open when you installed it, restart Traktor once so that it finds the ports.
+- **For one Traktor session:** `./start_s4.command --traktor-session`. The bridge opens its MIDI ports, then opens
+  Traktor (found by its bundle ID) and stops when you quit Traktor with Cmd-Q, even if the S4 is unplugged. If a
+  bridge is already running (e.g. the watcher), it only opens Traktor.
+- **By hand:** `./start_s4.command` (or double-click it). Stop with Ctrl-C. Start it before Traktor, so that the MIDI
+  ports exist. `./start_s4.command --print` shows every MIDI/LED event.
+
+In every mode:
+- The bridge waits for the S4 if it isn't plugged in and reconnects after unplugging. The MIDI ports stay open
+  meanwhile, so Traktor keeps its connection, and after a reconnect the LEDs come back the way Traktor last set them.
+- Only one bridge runs at a time. A second one started by hand says so and waits until the other one stops.
+- **Control positions:** with the watcher and in a Traktor session, the bridge sends the known fader and knob positions
+  as soon as Traktor listens (a second after Traktor first talks to the "S4 MK1 Bridge" port; after 30 s at the latest,
+  or after 8 s with `--no-leds`), so Traktor's mixer matches the hardware. This and the S4's first report skip the FX
+  knobs, so your effect presets keep their values until you move a knob. If the S4 has sent no positions yet, move one
+  fader slightly. `./start_s4.command --sync` makes the running bridge send all known positions, including FX.
 - **Moving the folder:** run `./uninstall_autostart.sh`, move the folder, then `rm -rf .venv && ./setup.sh`
   (the Python environment contains absolute paths) and `./install_autostart.sh` again.
 
@@ -93,8 +96,8 @@ Traktor plays to the virtual device **BlackHole 16ch**; `s4_audio` reads it and 
 3. Run `./start_s4.command --audio`. Extra options for `s4_audio`: `--audio-opts "--buffer-ms 10 --gain -3"`
    (list at the top of `s4_audio.c`).
 4. The first run asks for microphone permission for the terminal app (BlackHole is an input device to macOS).
-- `./install_autostart.sh --audio` starts it at login. Run it from a terminal once first, because macOS may not
-  show the microphone prompt for a background job.
+- With the watcher: `./install_autostart.sh --audio`. Run `./start_s4.command --audio` from a terminal once first,
+  because macOS may not show the microphone prompt for a background job.
 - Test tones without Traktor (bridge stopped): `./s4_audio --test-source`.
 - Latency is about 1.5 x the Traktor buffer + ring buffer + the USB lead (12 ms by default, `--lead`);
   a smaller Traktor buffer lowers it.
@@ -115,6 +118,8 @@ Traktor plays to the virtual device **BlackHole 16ch**; `s4_audio` reads it and 
 | `--audio` | off | also play Traktor's audio through the S4 |
 | `--audio-opts "..."` | | options for `s4_audio` (list at the top of `s4_audio.c`) |
 | `--traktor-session` | off | open Traktor, sync the control positions when it listens, stop when Traktor quits |
+| `--watch-traktor` | off | the watcher mode `install_autostart.sh` uses: MIDI ports always open, bridge only while Traktor runs |
+| `--traktor-process NAME` | from bundle ID | process name the watcher looks for, if it does not find Traktor by itself |
 | `--sync` | | on its own (`./start_s4.command --sync`): make the running bridge resend all control positions, FX included |
 | `--bend-depth D` | 0.60 | wheel turned untouched = stepless tempo bend; strongest bend as a fraction of tempo (0.6 = 60 %) |
 | `--bend-ref N` | 750 | wheel speed (ticks/s) that gives full bend; lower = bends more at the same speed |
@@ -155,8 +160,8 @@ alternate setting 1, write `01` to bulk OUT 0x01 (reply on 0x81).
   channel 7 (1-99 beats, 100+n = fraction 1/n with the dot, 0 = blank).
 
 ## Files
-- `s4_service.py` runs everything (single instance, restarts, log size); `start_s4.command`, `install_autostart.sh`
-  and `uninstall_autostart.sh` start it.
+- `s4_service.py` runs everything (single instance, restarts, log size, Traktor session and watcher);
+  `start_s4.command` starts it by hand, `install_autostart.sh` / `uninstall_autostart.sh` install / remove the watcher.
 - `s4_audio.c` + `s4_engine.h` (ring buffer and resampler): the USB side, built by `./build_audio.sh`. Rebuild after
   every change of a `.c` or `.h` file.
 - `s4_bridge.py` (MIDI side), `s4_map.py` (input byte map), `s4_leds.py` (LED table, meters, displays).

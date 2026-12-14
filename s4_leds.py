@@ -248,6 +248,12 @@ class LedOut:
         self.state = {}
         self._write(dev, [(n, want.get(n, 0)) for n in LED_NUMBERS], quiet=True)
 
+    def forget(self):
+        """Drop the remembered LED states (Traktor quit; its next start sends them again)."""
+        with self._lock:
+            self.want.clear()
+            self._dirty.clear()
+
     def all_off(self, dev):
         """Switch the S4's LEDs off (on stop). The wanted state is kept for the next restore()."""
         self._write(dev, [(n, 0) for n in LED_NUMBERS], quiet=True)

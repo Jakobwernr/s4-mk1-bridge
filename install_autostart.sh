@@ -1,5 +1,6 @@
 #!/bin/bash
-# Start the S4 bridge automatically at login (and restart it if it ever stops).
+# Install the Traktor watcher as a login item: from login on, the MIDI ports "S4 MK1 Bridge" are open and
+# the S4 bridge runs whenever Traktor runs (started when Traktor opens, stopped when it quits).
 # Options for the bridge can be given here, e.g.  ./install_autostart.sh --audio
 # ProcessType Interactive: without it, launchd throttles the CPU and I/O of background jobs,
 # which the real-time audio path (s4_audio) cannot afford.
@@ -25,6 +26,7 @@ cat > "$PLIST" <<PLISTEOF
     <string>$(xml "$PY")</string>
     <string>-u</string>
     <string>$(xml "$DIR/s4_service.py")</string>
+    <string>--watch-traktor</string>
 $ARGS  </array>
   <key>WorkingDirectory</key><string>$(xml "$DIR")</string>
   <key>RunAtLoad</key><true/>
@@ -38,5 +40,5 @@ PLISTEOF
 launchctl bootout "gui/$(id -u)/com.s4bridge" >/dev/null 2>&1 || true
 plutil -lint "$PLIST" >/dev/null || { echo "The generated $PLIST is not valid."; exit 1; }
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-echo "Installed. The bridge now starts at login. Log: $LOG"
+echo "Installed. From now on the S4 bridge runs whenever Traktor runs (also after the next login). Log: $LOG"
 echo "To stop and remove it:  ./uninstall_autostart.sh"

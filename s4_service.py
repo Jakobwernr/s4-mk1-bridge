@@ -8,13 +8,16 @@ Only one instance runs at a time: a second one waits until the first has stopped
   python s4_service.py [options]                    controls and LEDs only
   python s4_service.py --audio [options]            also audio through the S4 (BlackHole -> S4)
   python s4_service.py --traktor-session [options]  open Traktor and stop the bridge when Traktor quits
+  python s4_service.py --watch-traktor [options]    keep the MIDI ports open; run the bridge whenever Traktor
+                                                    runs (what install_autostart.sh starts at login)
   python s4_service.py --sync                       resend current positions from the running bridge
   python s4_service.py --audio --audio-opts "--buffer-ms 10 --gain -3"   options for s4_audio
 
 Options: see s4_bridge.py (--print, --jog-div, --bend-*, --no-leds, --led-chunks) and
   --no-reset     don't re-enumerate the S4 when s4_audio starts
+  --traktor-process NAME   process name the watcher looks for (default: found from Traktor's bundle ID)
 """
-import os, shlex, signal, stat, subprocess, sys, time
+import os, plistlib, shlex, signal, stat, subprocess, sys, threading, time
 import s4_bridge
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -23,6 +26,7 @@ LOG_MAX = 20_000_000          # bytes; launchd appends to the log file forever
 TRAKTOR_BUNDLE_ID = "com.native-instruments.Traktor"
 TRAKTOR_STARTUP_SECONDS = 8    # automatic sync without LED input (--no-leds): nothing tells us Traktor is up
 TRAKTOR_FALLBACK_SECONDS = 30  # with LED input the sync follows Traktor's first MIDI message; this is the fallback
+WATCH_INTERVAL = 1.0           # seconds between checks whether Traktor runs (--watch-traktor)
 _proc = None
 _stopping = False
 
@@ -76,6 +80,84 @@ def stop_audio():
             _proc.wait()
     _proc = None
 
+# ---- when does a bridge session end? -------------------------------------------------------------
+class Always:
+    """Plain start: the bridge runs until Ctrl-C or the system stops it."""
+    returncode = 0
+    def over(self):
+        return False
+    def wait(self, delay):
+        time.sleep(delay)
+        return False
+
+class Launched:
+    """--traktor-session: Traktor was opened with `open -W`; the session ends when that returns."""
+    def __init__(self, popen):
+        self.popen = popen
+    @property
+    def returncode(self):
+        return self.popen.returncode
+    def over(self):
+        return self.popen.poll() is not None
+    def wait(self, delay):
+        """Sleep up to delay seconds; True if Traktor quit meanwhile."""
+        try:
+            self.popen.wait(timeout=delay)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+
+def traktor_process_names():
+    """Executable names of the installed Traktor apps (CFBundleExecutable), found by bundle ID."""
+    names = set()
+    try:
+        found = subprocess.run(["/usr/bin/mdfind", f"kMDItemCFBundleIdentifier == '{TRAKTOR_BUNDLE_ID}'"],
+                               capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        found = ""
+    for app in found.splitlines():
+        try:
+            with open(os.path.join(app, "Contents", "Info.plist"), "rb") as f:
+                names.add(plistlib.load(f)["CFBundleExecutable"])
+        except (OSError, KeyError, ValueError, plistlib.InvalidFileException):
+            pass
+    return sorted(names) or ["Traktor"]
+
+class Watcher:
+    """--watch-traktor: a thread checks every WATCH_INTERVAL whether a Traktor process runs."""
+    returncode = 0
+    def __init__(self, names):
+        self.names = names
+        self._running, self._gone = threading.Event(), threading.Event()
+        self._gone.set()
+        threading.Thread(target=self._poll, daemon=True).start()
+    def _check(self):
+        for name in self.names:
+            try:
+                if subprocess.run(["/usr/bin/pgrep", "-x", name], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL).returncode == 0:
+                    return True
+            except OSError:
+                pass
+        return False
+    def _poll(self):
+        while True:
+            if self._check():
+                self._gone.clear(); self._running.set()
+            else:
+                self._running.clear(); self._gone.set()
+            time.sleep(WATCH_INTERVAL)
+    def running(self):
+        return self._running.is_set()
+    def over(self):
+        return not self._running.is_set()
+    def wait(self, delay):
+        """Sleep up to delay seconds; True if Traktor quit meanwhile."""
+        return self._gone.wait(delay)
+    def wait_running(self, delay):
+        return self._running.wait(delay)
+
+# ---- main -------------------------------------------------------------------------------------------
 def main():
     if sys.argv[1:] == ["--sync"]:
         s4_bridge.request_sync()
@@ -86,6 +168,7 @@ def main():
     signal.signal(signal.SIGINT, _stop)
     trim_log()
     traktor_session = "--traktor-session" in sys.argv
+    watch = "--watch-traktor" in sys.argv
     try:
         lock = s4_bridge.acquire_lock(wait=not traktor_session)
     except BlockingIOError:                    # only with --traktor-session (it does not wait)
@@ -102,11 +185,18 @@ def main():
         ports = s4_bridge.ports_from_args()   # ready before Traktor opens and kept across reconnects
         traktor = None
         try:
+            if watch:
+                if "--traktor-process" in sys.argv:
+                    names = [sys.argv[sys.argv.index("--traktor-process") + 1]]
+                else:
+                    names = traktor_process_names()
+                return watch_traktor(ports, exe, args, Watcher(names))
             if traktor_session:
                 traktor = subprocess.Popen(
                     ["/usr/bin/open", "-W", "-b", TRAKTOR_BUNDLE_ID], start_new_session=True
                 )
-            return run(ports, exe, args, traktor)
+                return run(ports, exe, args, Launched(traktor), auto_sync=True)
+            return run(ports, exe, args, Always(), auto_sync=False)
         finally:
             ports.close()
             stop_audio()
@@ -115,22 +205,47 @@ def main():
                 traktor.terminate()
                 traktor.wait()
 
-def run(ports, exe, args, traktor=None):
+def watch_traktor(ports, exe, args, watcher):
+    """Keep the MIDI ports open (Traktor finds them at its start); run s4_audio and the bridge only while
+    Traktor runs, so the S4 is free for other programs in between."""
+    print(f"Watching for Traktor (process {', '.join(watcher.names)}); MIDI ports \"S4 MK1 Bridge\" are open.",
+          flush=True)
+    try:
+        while not _stopping:
+            while not watcher.wait_running(1.0):
+                if _stopping:
+                    return 0
+            started = time.monotonic()
+            seen = ports.midi_seen
+            if seen is not None and seen < started - 2 * WATCH_INTERVAL:
+                ports.midi_seen = None           # left over from an earlier Traktor session
+            print(f"{time.strftime('%H:%M:%S')}  Traktor started: starting the S4 bridge", flush=True)
+            rc = run(ports, exe, args, watcher, auto_sync=True)
+            stop_audio()
+            ports.midi_seen = None
+            if ports.leds:
+                ports.leds.forget()              # the next Traktor session sends its own LED states
+            if _stopping or rc == 2:
+                return rc
+            print(f"{time.strftime('%H:%M:%S')}  Traktor quit: S4 bridge stopped, waiting for Traktor", flush=True)
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+def run(ports, exe, args, session, auto_sync):
+    """Run s4_audio and the bridge until the session is over (see Always / Launched / Watcher), Ctrl-C,
+    or a bad s4_audio option (2). Restarts both after unplugging or USB errors."""
     global _proc
     fallback = None
-    if traktor is not None:
+    if auto_sync:
         fallback = time.monotonic() + (TRAKTOR_STARTUP_SECONDS if ports.inp is None else TRAKTOR_FALLBACK_SECONDS)
-
-    def traktor_closed():
-        return traktor is not None and traktor.poll() is not None
-
     fails, started = 0, 0.0
     while True:
         try:
             if _stopping:
                 return 0
-            if traktor_closed():
-                return traktor.returncode
+            if session.over():
+                return session.returncode
             if _proc is None or _proc.poll() is not None:
                 if _proc is not None:
                     rc = _proc.returncode
@@ -138,24 +253,18 @@ def run(ports, exe, args, traktor=None):
                     if rc == 2:                  # bad option: restarting will not help
                         return 2
                     fails = fails + 1 if time.time() - started < 30 else 0
-                    delay = 3 if fails < 5 else 10      # back off if the S4 is busy or keeps failing
-                    if traktor is None:
-                        time.sleep(delay)
-                    else:
-                        try:
-                            return traktor.wait(timeout=delay)
-                        except subprocess.TimeoutExpired:
-                            pass
+                    if session.wait(3 if fails < 5 else 10):    # back off if the S4 is busy or keeps failing
+                        return session.returncode
                     print("restarting s4_audio ...", flush=True)
                 trim_log()
                 started = time.time()
                 _proc = start_audio(exe, args)
             if _proc.poll() is None and os.path.exists(SOCK):
-                if s4_bridge.main(ports, SOCK, should_stop=traktor_closed, auto_sync=traktor is not None,
+                if s4_bridge.main(ports, SOCK, should_stop=session.over, auto_sync=auto_sync,
                                   sync_fallback_at=fallback) == 0 or _stopping:
-                    return traktor.returncode if traktor_closed() else 0
-            else:
-                time.sleep(1)                    # s4_audio is waiting for the S4 (or just exited)
+                    return session.returncode if session.over() else 0
+            elif session.wait(1):                # s4_audio is waiting for the S4 (or just exited)
+                return session.returncode
         except KeyboardInterrupt:
             return 0
 
