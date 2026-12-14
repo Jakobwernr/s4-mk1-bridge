@@ -22,7 +22,7 @@ Options (given to s4_service.py / start_s4.command):
   --led-chunks   pack 16 LED writes into one USB write (check with s4_ledtest.py --chunks first)
   python s4_bridge.py --layout   only write s4_midi_layout.json next to this file
 """
-import json, math, os, struct, sys, time
+import json, math, os, socket, struct, sys, time
 import s4_map as M
 import s4_leds as LEDS
 
@@ -40,6 +40,8 @@ BEND_ATTACK = 0.03       # seconds to follow a rising bend
 BEND_RELEASE = 0.08      # seconds to fall back to no bend
 LAYOUT_FILE = os.path.join(HERE, "s4_midi_layout.json")
 LOCK_FILE = os.path.expanduser("~/.s4_bridge.lock")
+SYNC_SOCKET = os.path.expanduser("~/.s4_bridge_sync.sock")
+FX_KNOBS = {name for name in M.ANALOG if ".FX." in name}
 
 def build_layout():
     lay = {"buttons": {}, "touch": {}, "analog": {}, "encoders": {}, "jogs": {}}
@@ -61,7 +63,8 @@ def rel(d):
     return d if d > 0 else 128 + d
 
 class Bridge:
-    def __init__(self, send, log=None, jog_div=1, bend_ref=BEND_REF, bend_exp=BEND_EXP, bend_depth=BEND_DEPTH):
+    def __init__(self, send, log=None, jog_div=1, bend_ref=BEND_REF, bend_exp=BEND_EXP, bend_depth=BEND_DEPTH,
+                 *, preserve_fx=False):
         self.send, self.log, self.jog_div = send, log, max(1, jog_div)
         self.bend_ref, self.bend_exp, self.bend_depth = bend_ref, bend_exp, bend_depth
         self.jog_speed = {n: 0.0 for n in M.JOGS}      # smoothed wheel speed, ticks per second
@@ -76,6 +79,8 @@ class Bridge:
         self.touch = {n: False for n in M.TOUCH}
         self.enc_prev = None        # previous digital message (baseline for counters)
         self._t = 0.0
+        self.preserve_fx = preserve_fx
+        self.analog_values = {}
         self.analog_last = {}
 
     def _out(self, data, text):
@@ -177,13 +182,12 @@ class Bridge:
             v = min(w[off // 2], 4095)
             if v <= 6: v = 0
             if v >= 4089: v = 4095
+            self.analog_values[name] = v
             last = self.analog_last.get(name)
-            if last is None or abs(v - last) >= ANALOG_DEADBAND or (v in (0, 4095) and v != last):
+            if last is None and self.preserve_fx and name in FX_KNOBS:
                 self.analog_last[name] = v
-                s = self.lay["analog"][name]
-                v14 = round(v * 16383 / 4095)
-                self._cc(s["channel"], s["cc_msb"], v14 >> 7, f"{name:24s} {v:4d}  ch{s['channel']} cc {s['cc_msb']}/{s['cc_lsb']}")
-                self.send([0xB0 | (s["channel"] - 1), s["cc_lsb"], v14 & 127])
+            elif last is None or abs(v - last) >= ANALOG_DEADBAND or (v in (0, 4095) and v != last):
+                self._send_analog(name, v)
         for name, (off, on_t, off_t) in M.TOUCH.items():
             v = w[off // 2]
             st = self.touch[name]
@@ -191,6 +195,47 @@ class Bridge:
                 self.touch[name] = True;  self._note(name, self.lay["touch"][name], True)
             elif st and v <= off_t:
                 self.touch[name] = False; self._note(name, self.lay["touch"][name], False)
+
+    def _send_analog(self, name, value):
+        self.analog_last[name] = value
+        spec = self.lay["analog"][name]
+        channel, msb, lsb = spec["channel"], spec["cc_msb"], spec["cc_lsb"]
+        value14 = round(value * 16383 / 4095)
+        self._cc(channel, msb, value14 >> 7, f"{name:24s} {value:4d}  ch{channel} cc {msb}/{lsb}")
+        self.send([0xB0 | (channel - 1), lsb, value14 & 127])
+
+    def sync_positions(self, *, include_fx=True):
+        count = 0
+        for name, value in self.analog_values.items():
+            if include_fx or name not in FX_KNOBS:
+                self._send_analog(name, value)
+                count += 1
+        return count
+
+def handle_sync_request(listener, bridge):
+    try:
+        client, _ = listener.accept()
+    except BlockingIOError:
+        return
+    with client:
+        count = bridge.sync_positions()
+        try:
+            client.sendall(f"{count}\n".encode("ascii"))
+        except OSError:
+            pass                            # the client can leave before reading the reply
+
+def request_sync():
+    try:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(3)
+            client.connect(SYNC_SOCKET)
+            with client.makefile("rb") as response:
+                count = int(response.readline(16))
+    except (OSError, ValueError):
+        sys.exit("The S4 bridge did not respond. Start it and check that the S4 is connected.")
+    if not count:
+        sys.exit("No positions received yet. Move one S4 control slightly and retry.")
+    print(f"Sent {count} S4 control positions to the MIDI port.")
 
 def _print_log(text):
     print(f"{time.strftime('%H:%M:%S')}  {text}", flush=True)
@@ -222,7 +267,7 @@ def ports_from_args():
     return Ports("--no-leds" not in sys.argv, _print_log if "--print" in sys.argv else None,
                  "--led-chunks" in sys.argv)
 
-def acquire_lock():
+def acquire_lock(wait=True):
     """Only one bridge may run: two would fight over the S4, the MIDI ports and s4_audio's socket.
     If another instance holds the lock (e.g. the autostart), wait until it stops."""
     import fcntl
@@ -234,6 +279,9 @@ def acquire_lock():
             f.seek(0); f.truncate(); f.write(f"{os.getpid()}\n"); f.flush()
             return f                                   # keep the file open: the lock lasts until exit
         except BlockingIOError:
+            if not wait:
+                f.close()
+                raise
             if not told:
                 print("Another S4 bridge is already running (the autostart? stop it with ./uninstall_autostart.sh).\n"
                       "Waiting until it stops - Ctrl-C to cancel.", flush=True)
@@ -311,7 +359,7 @@ class S4Link:
         except OSError:
             pass
 
-def main(ports, sock_path):
+def main(ports, sock_path, *, should_stop=lambda: False, sync_at=None):
     """Run the bridge on s4_audio's control socket until it breaks (returns 1), s4_audio is not
     reachable (3) or Ctrl-C / stop (0). Called by s4_service.py, which owns the ports."""
     opt = lambda flag, default: float(sys.argv[sys.argv.index(flag) + 1]) if flag in sys.argv else default
@@ -323,15 +371,31 @@ def main(ports, sock_path):
     except LinkLost as e:
         print(e, flush=True)
         return 3
-    bridge = Bridge(ports.out.send_message, _print_log if "--print" in sys.argv else None, jog_div, *bend)
+    bridge = Bridge(ports.out.send_message, _print_log if "--print" in sys.argv else None,
+                    jog_div, *bend, preserve_fx=sync_at is not None)
     code = 0
+    listener = socket.socket(socket.AF_UNIX)
+    listening = False
     try:
+        if os.path.exists(SYNC_SOCKET):
+            os.unlink(SYNC_SOCKET)            # stale socket from a previous run, under the service lock
+        listener.bind(SYNC_SOCKET)
+        listening = True
+        os.chmod(SYNC_SOCKET, 0o600)
+        listener.listen(1)
+        listener.setblocking(False)
         if leds:
             leds.restore(dev)                    # LEDs as Traktor last set them (all off on the first start)
         print('MIDI ports "S4 MK1 Bridge" are live - Ctrl-C to stop.', flush=True)
-        while True:
+        while not should_stop():
+            if sync_at is not None and time.monotonic() >= sync_at:
+                count = bridge.sync_positions(include_fx=False)
+                if count:
+                    print(f"Automatically synced {count} S4 control positions.", flush=True)
+                sync_at = None
             for kind, msg in M.split_messages(dev.read(5)):
                 bridge.feed(kind, msg)
+            handle_sync_request(listener, bridge)
             bridge.tick()
             if leds: leds.pump(dev)
     except KeyboardInterrupt:
@@ -340,9 +404,14 @@ def main(ports, sock_path):
         print("S4 connection lost:", e, flush=True)
         code = 1
     finally:
-        if leds and code == 0:
-            leds.all_off(dev)
-        dev.close()
+        listener.close()
+        if listening:
+            os.unlink(SYNC_SOCKET)
+        try:
+            if leds and code == 0:
+                leds.all_off(dev)
+        finally:
+            dev.close()
     return code
 
 if __name__ == "__main__":
